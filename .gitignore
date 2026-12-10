@@ -1,0 +1,6 @@
+.env
+.env.*
+*.key
+*.secret
+mototrbo-arc4-service
+mototrbo-arc4-service-source.zip
