@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -70,5 +73,50 @@ func TestEncodePIHeaderMatchesPublishedHeader(t *testing.T) {
 	}
 	if got := hex.EncodeToString(pi[:]); got != "21100f531699c40000010810" {
 		t.Fatalf("PI header %s, want 21100f531699c40000010810", got)
+	}
+}
+
+func TestInspectIPSCVoicePacketExtractsThreeAMBEFrames(t *testing.T) {
+	packet := "800004977e012dedcf000009020000465e00805d2d490a223107000000000a1440541cbd8ee6d793cd54372cbe82e8c4004a2a78"
+	s := &service{token: []byte("test-token")}
+	r := httptest.NewRequest("POST", "/v1/inspect-ipsc", strings.NewReader(`{"packet_hex":"`+packet+`"}`))
+	w := httptest.NewRecorder()
+	s.inspectIPSC(w, r)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	var got inspectIPSCResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SourceID != 3009999 || got.DestinationID != 9 || got.Timeslot != 1 {
+		t.Fatalf("unexpected call metadata: %+v", got)
+	}
+	if got.VoiceLayout != "A" || len(got.Frames) != 3 || len(got.BadFrames) != 3 {
+		t.Fatalf("unexpected voice extraction: %+v", got)
+	}
+	for i, frame := range got.Frames {
+		b, err := hex.DecodeString(frame)
+		if err != nil || len(b) != frameBytes {
+			t.Fatalf("frame %d is not a 7-byte AMBE frame: %q", i, frame)
+		}
+	}
+}
+
+func TestInspectIPSCDataPacketExtractsPayload(t *testing.T) {
+	packet := "800004977e1d2dedcf0000090200000d9e2080dd7b5f482e7d3e0000000001c0000a800a00600000000000092dedcf644e270071466f"
+	s := &service{token: []byte("test-token")}
+	r := httptest.NewRequest("POST", "/v1/inspect-ipsc", strings.NewReader(`{"packet_hex":"`+packet+`"}`))
+	w := httptest.NewRecorder()
+	s.inspectIPSC(w, r)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	var got inspectIPSCResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SourceID != 3009999 || got.DataType == "" || got.DataBits != 96 || got.DataHex == "" {
+		t.Fatalf("unexpected data extraction: %+v", got)
 	}
 }

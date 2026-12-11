@@ -3,4 +3,5 @@
 *.key
 *.secret
 mototrbo-arc4-service
+mototrbo-bridge
 mototrbo-arc4-service-source.zip

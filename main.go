@@ -15,6 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/USA-RedDragon/dmrgo/v2/enums"
+	"github.com/USA-RedDragon/dmrgo/v2/transport/ipsc"
+	"github.com/USA-RedDragon/dmrgo/v2/vocoder"
 )
 
 const (
@@ -44,6 +48,32 @@ type decryptRequest struct {
 	Frames      []string `json:"frames"`
 }
 
+type inspectIPSCRequest struct {
+	PacketHex        string `json:"packet_hex"`
+	AuthTrailerBytes int    `json:"auth_trailer_bytes,omitempty"`
+}
+
+type inspectIPSCResponse struct {
+	Opcode        string   `json:"opcode"`
+	CallSequence  uint8    `json:"call_sequence"`
+	SourceID      uint32   `json:"source_id"`
+	DestinationID uint32   `json:"destination_id"`
+	Timeslot      int      `json:"timeslot"`
+	Encrypted     bool     `json:"encrypted"`
+	CallEnd       bool     `json:"call_end"`
+	RTPSequence   uint16   `json:"rtp_sequence"`
+	RTPTimestamp  uint32   `json:"rtp_timestamp"`
+	BurstType     string   `json:"burst_type"`
+	VoiceLayout   string   `json:"voice_layout,omitempty"`
+	Frames        []string `json:"frames,omitempty"`
+	BadFrames     []bool   `json:"bad_frames,omitempty"`
+	DataType      string   `json:"data_type,omitempty"`
+	DataTypeCode  uint8    `json:"data_type_code,omitempty"`
+	DataBits      uint16   `json:"data_bits,omitempty"`
+	DataHex       string   `json:"data_hex,omitempty"`
+	PrivacyHeader bool     `json:"privacy_header,omitempty"`
+}
+
 type callResponse struct {
 	Algorithm        string   `json:"algorithm"`
 	KeyID            uint8    `json:"key_id"`
@@ -67,6 +97,7 @@ func main() {
 	})
 	mux.Handle("POST /v1/encrypt-call", s.auth(http.HandlerFunc(s.encryptCall)))
 	mux.Handle("POST /v1/decrypt-call", s.auth(http.HandlerFunc(s.decryptCall)))
+	mux.Handle("POST /v1/inspect-ipsc", s.auth(http.HandlerFunc(s.inspectIPSC)))
 	log.Printf("ARC4 Enhanced Privacy service listening on %s (key ID %d)", addr, s.keyID)
 	httpServer := &http.Server{
 		Addr:              addr,
@@ -198,6 +229,78 @@ func (s *service) decryptCall(w http.ResponseWriter, r *http.Request) {
 		PIHeaderHex:      strings.ToLower(req.PIHeaderHex),
 		Frames:           encodeFrames(frames),
 	})
+}
+
+func (s *service) inspectIPSC(w http.ResponseWriter, r *http.Request) {
+	var req inspectIPSCRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		return
+	}
+	if req.AuthTrailerBytes != 0 && req.AuthTrailerBytes != 20 {
+		http.Error(w, "auth_trailer_bytes must be 0 or 20 (HMAC-SHA1)", http.StatusBadRequest)
+		return
+	}
+	packet, err := hex.DecodeString(req.PacketHex)
+	if err != nil || len(packet) < 31+req.AuthTrailerBytes {
+		http.Error(w, "packet_hex must contain a complete IPSC user packet", http.StatusBadRequest)
+		return
+	}
+	if req.AuthTrailerBytes > 0 {
+		packet = packet[:len(packet)-req.AuthTrailerBytes]
+	}
+	u, err := ipsc.DecodeUser(packet)
+	if err != nil {
+		http.Error(w, "invalid or unsupported IPSC user packet: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	timeslot := 1
+	if uint8(u.Info)&0x20 != 0 {
+		timeslot = 2
+	}
+	resp := inspectIPSCResponse{
+		Opcode: u.Opcode.String(), CallSequence: u.CallSeq, SourceID: u.Source,
+		DestinationID: u.Destination, Timeslot: timeslot,
+		Encrypted: u.Info.Privacy(), CallEnd: u.Info.End(),
+		RTPSequence: u.RTP.Seq, RTPTimestamp: u.RTP.Timestamp,
+		BurstType: u.Burst.Type().String(),
+	}
+	if u.IsVoice() {
+		frames, bad := vocoder.UnpackAMBEVoiceFlags(u.Voice.AMBE)
+		bad[0] = u.Voice.Control&0x01 != 0
+		resp.VoiceLayout = voiceLayoutName(u.Voice.Layout)
+		resp.Frames = make([]string, len(frames))
+		resp.BadFrames = make([]bool, len(frames))
+		for i := range frames {
+			resp.Frames[i] = hex.EncodeToString(frames[i][:])
+			resp.BadFrames[i] = bad[i]
+		}
+	} else if dt, ok := u.Burst.Type().DataType(); ok {
+		resp.DataType = dt.String()
+		resp.DataTypeCode = uint8(dt)
+		resp.DataBits = u.Data.Bits
+		n := (int(u.Data.Bits) + 7) / 8
+		if n > len(u.Data.Octets) {
+			http.Error(w, "IPSC data payload length is invalid", http.StatusBadRequest)
+			return
+		}
+		resp.DataHex = hex.EncodeToString(u.Data.Octets[:n])
+		resp.PrivacyHeader = dt == enums.DataTypePIHeader
+	}
+	writeJSON(w, resp)
+}
+
+func voiceLayoutName(layout ipsc.VoiceLayout) string {
+	switch layout {
+	case ipsc.VoiceLayoutA:
+		return "A"
+	case ipsc.VoiceLayoutBCDF:
+		return "B/C/D/F"
+	case ipsc.VoiceLayoutE:
+		return "E"
+	default:
+		return "unknown"
+	}
 }
 
 // cryptFrames processes AMBE+2 frames in call order. DMR enhanced privacy
