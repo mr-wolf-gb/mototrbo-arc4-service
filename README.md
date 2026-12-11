@@ -62,6 +62,30 @@ curl -sS http://127.0.0.1:8080/v1/inspect-ipsc \
   -d '{"packet_hex":"IPSC_UDP_PAYLOAD_HEX"}'
 ```
 
+### IPSC user-packet structure
+
+Offsets below are zero-based from the first byte of the IPSC UDP payload. They exclude any optional authentication trailer. The packet begins with a common 31-byte header; the opcode selects group/private voice or data.
+
+| Offset | Length | Field |
+|---:|---:|---|
+| 0 | 1 | Opcode: `0x80` group voice, `0x81` private voice, `0x83` group data, `0x84` private data |
+| 1–4 | 4 | Sending repeater/peer ID |
+| 5 | 1 | Call sequence ID |
+| 6–8 | 3 | Source subscriber/radio ID |
+| 9–11 | 3 | Destination talkgroup or radio ID |
+| 12 | 1 | Call type/priority; commonly `0x02` voice and `0x01` data |
+| 13–16 | 4 | Motorola call-control field |
+| 17 | 1 | Call info: bit 7 privacy flag, bit 6 end flag, bit 5 timeslot 2 |
+| 18–29 | 12 | RTP header: sequence at 20–21, timestamp at 22–25, SSRC at 26–29 |
+| 30 | 1 | Burst/data type; `0x0A` is voice, `0x1F` is raw burst, other values identify DMR data types |
+| 31 onward | variable | Voice or data burst body |
+
+For voice bursts, the first body byte is the body length, followed by a control byte and 19 packed AMBE bytes. Layout A is 52 bytes total (31-byte header plus 21-byte body). Layouts B/C/D/F are 57 bytes total and add four embedded-signalling bytes and an EMB byte. Layout E is 66 bytes total and carries the same embedded fields plus the 9-byte full Link Control value. The 19 packed bytes contain three 49-bit AMBE+2 frames and two bad-frame bits; this service unpacks them into three separate 7-byte frames.
+
+Data-burst bodies start with a status byte and a 16-bit word count at offsets 31–33. When a body is present, offsets 34–35 hold flags and 36–37 hold the data bit count. Decoded data bytes start at offset 38 and are padded to 16-bit words; any trailing bytes are metadata such as slot-type or RSSI information. A PI Header is identified by the DMR data type in the burst field, and its decoded payload is returned as `data_hex`.
+
+This packet map follows the open-source [`dmrgo` IPSC decoder](https://github.com/USA-RedDragon/dmrgo/tree/v2.1.0/v2/transport/ipsc) and the community [IPSC packet reference](https://github.com/n0mjs710/ipsc2hbp/blob/main/ipsc_packet_reference.md). IPSC is Motorola-specific; some control fields are reverse-engineered rather than defined by a public Motorola protocol specification.
+
 Supply only the IPSC user packet payload, not Ethernet/IP/UDP headers. The IPSC parser expects the authentication trailer to be removed. If the peer's IPSC authentication is enabled and the captured UDP payload ends in a 20-byte HMAC-SHA1 trailer, set `auth_trailer_bytes` to `20`; the service strips those bytes but does not verify the HMAC. For example, add `"auth_trailer_bytes":20` to the JSON object. The endpoint handles user opcodes `0x80`, `0x81`, `0x83`, and `0x84`; it does not parse peer registration or keepalive packets.
 
 The extracted frames from a single packet are not a complete call. Preserve and order all voice bursts, and associate them with the correct PI header and call, before calling `/v1/decrypt-call`. The inspection endpoint does not itself decrypt, rewrite, or transmit IPSC packets.
